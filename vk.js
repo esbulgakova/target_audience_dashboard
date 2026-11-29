@@ -7,27 +7,45 @@ const timedOut = new WeakSet();
 const reloadMessage = 'VK долго не отвечает. Закройте окно запроса и перезагрузите страницу.';
 
 class SearchError extends Error {
-  constructor(message, reloadRequired = false) {
+  constructor(message, reloadRequired = false, details = {}) {
     super(message);
     this.reloadRequired = reloadRequired;
+    this.code = details.code ?? null;
+    this.subcode = details.subcode ?? null;
   }
+}
+
+// Сохраняем только числовые коды API, без сырых ошибок и request_params.
+function apiDetails(error) {
+  if (error instanceof SearchError) return {code: error.code, subcode: error.subcode};
+  const data = error?.error_type && error.error_type !== 'api_error'
+    ? null : (error?.error_data ?? error);
+  if (data?.error_subcode !== undefined && !Number.isSafeInteger(data.error_subcode)) {
+    return {code: null, subcode: null};
+  }
+  return {
+    code: Number.isSafeInteger(data?.error_code) ? data.error_code : null,
+    subcode: Number.isSafeInteger(data?.error_subcode) ? data.error_subcode : null,
+  };
 }
 
 // Не показываем error_msg и request_params: в них может оказаться токен.
 export function safeMessage(error) {
   if (error instanceof SearchError) return error.message;
-  const code = error?.error_type && error.error_type !== 'api_error'
-    ? undefined : (error?.error_data?.error_code ?? error?.error_code);
+  const {code, subcode} = apiDetails(error);
+  if (code === 15 && [1133, 1134].includes(subcode)) {
+    return 'VK запретил выполнение метода для текущего доступа.';
+  }
   const messages = {
     5: 'VK не принял токен. Попробуйте заново разрешить доступ.',
     6: 'Слишком много запросов к VK. Подождите немного и повторите поиск.',
     14: 'VK требует CAPTCHA. Сбор остановлен.',
     15: 'VK запретил доступ к сообществу или методу. Сбор остановлен.',
-    18: 'Сообщество удалено или заблокировано. Сбор остановлен.',
+    18: 'VK сообщил об удалённом или заблокированном пользователе. Сбор остановлен.',
     27: 'Этот тип токена не подходит для метода VK.',
     28: 'Этот тип токена не подходит для метода VK.',
     29: 'Достигнут лимит запросов VK. Повторите поиск позже.',
-    200: 'Нет доступа к участникам сообщества. Сбор остановлен.',
+    200: 'VK вернул ошибку доступа. Сбор остановлен.',
     203: 'Нет доступа к сообществу. Сбор остановлен.',
     1051: 'Метод недоступен для выданного типа доступа VK.',
   };
@@ -51,7 +69,7 @@ async function send(bridge, event, params, timeout) {
     ]);
   } catch (error) {
     if (error instanceof SearchError) throw error;
-    throw new SearchError(safeMessage(error));
+    throw new SearchError(safeMessage(error), false, apiDetails(error));
   } finally {
     clearTimeout(timer);
   }
@@ -98,15 +116,24 @@ export async function findPeople(bridge, query, onProgress = () => {}) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new SearchError('Поиск занял больше 90 секунд. Список не сохранён; попробуйте более узкую тему.');
     lastRequest = Date.now();
-    const response = await send(bridge, 'VKWebAppCallAPIMethod', {
-      method,
-      params: {...params, v: '5.199', access_token: auth.access_token},
-    }, Math.min(15000, remaining));
-    if (response?.error) throw new SearchError(safeMessage(response.error));
-    const data = response?.response;
-    if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.count) || data.count < data.items.length
-      || data.items.length > params.count) throw invalidResponse();
-    return data;
+    try {
+      const response = await send(bridge, 'VKWebAppCallAPIMethod', {
+        method,
+        params: {...params, v: '5.199', access_token: auth.access_token},
+      }, Math.min(15000, remaining));
+      if (response?.error) throw new SearchError(safeMessage(response.error), false, apiDetails(response.error));
+      const data = response?.response;
+      if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.count) || data.count < data.items.length
+        || data.items.length > params.count) throw invalidResponse();
+      return data;
+    } catch (error) {
+      const details = apiDetails(error);
+      const context = [method];
+      if (params.group_id) context.push(`сообщество ${params.group_id}`, `offset ${params.offset}`);
+      if (details.code !== null) context.push(`VK ${details.code}`);
+      if (details.subcode !== null) context.push(`подкод ${details.subcode}`);
+      throw new SearchError(`${safeMessage(error)} (${context.join(', ')})`, error?.reloadRequired === true, details);
+    }
   };
 
   onProgress('Ищем сообщества по теме…');
@@ -118,7 +145,7 @@ export async function findPeople(bridge, query, onProgress = () => {}) {
   const seenGroups = new Set();
   let limited = found.count > MAX_GROUPS;
 
-  for (const group of found.items) {
+  for (const [index, group] of found.items.entries()) {
     if (!validId(group?.id) || typeof group.name !== 'string' || !group.name.trim()) throw invalidResponse();
     if (seenGroups.has(group.id)) continue;
     seenGroups.add(group.id);
@@ -126,28 +153,44 @@ export async function findPeople(bridge, query, onProgress = () => {}) {
       warnings.push(`Сообщество ${group.id} пропущено: закрыто или недоступно.`);
       continue;
     }
+    // Добавляем группу в общий результат только после завершения всех её страниц.
+    const groupIds = new Set();
+    let groupLimited = false;
     let offset = 0;
     const seenPages = new Set();
-    while (offset < MAX_MEMBERS) {
-      onProgress(`Читаем участников сообщества ${groups.length + 1} из ${found.items.length}… Получено ID: ${ids.size}.`);
-      const page = await api('groups.getMembers', {
-        group_id: group.id, sort: 'id_asc', count: Math.min(1000, MAX_MEMBERS - offset), offset,
-      });
-      if (page.items.some(id => !validId(id))) throw invalidResponse();
-      if (!page.items.length) {
-        if (offset < page.count) throw invalidResponse();
-        break;
+    try {
+      while (offset < MAX_MEMBERS) {
+        onProgress(`Читаем участников сообщества ${index + 1} из ${found.items.length}… Получено ID: ${ids.size}.`);
+        const page = await api('groups.getMembers', {
+          group_id: group.id, sort: 'id_asc', count: Math.min(1000, MAX_MEMBERS - offset), offset,
+        });
+        if (page.items.some(id => !validId(id))) throw invalidResponse();
+        if (!page.items.length) {
+          if (offset < page.count) throw invalidResponse();
+          break;
+        }
+        const signature = page.items.join(',');
+        if (seenPages.has(signature)) throw invalidResponse();
+        seenPages.add(signature);
+        for (const id of page.items) groupIds.add(id);
+        // Сдвигаемся на размер страницы, даже если часть ID уже встречалась.
+        offset += page.items.length;
+        groupLimited ||= page.count > MAX_MEMBERS;
+        if (offset >= page.count) break;
       }
-      const signature = page.items.join(',');
-      if (seenPages.has(signature)) throw invalidResponse();
-      seenPages.add(signature);
-      for (const id of page.items) ids.add(id);
-      // Сдвигаемся на размер страницы, даже если часть ID уже встречалась.
-      offset += page.items.length;
-      limited ||= page.count > MAX_MEMBERS;
-      if (offset >= page.count) break;
+    } catch (error) {
+      // Общий код15 не доказывает причину отказа. Пробуем только следующие группы;
+      // известный подкод запрета метода, лимиты, CAPTCHA и ошибки токена — фатальны.
+      if (error.code !== 203 && !(error.code === 15 && error.subcode === null)) throw error;
+      warnings.push(`Сообщество ${group.id} пропущено: VK отказал в чтении участников (groups.getMembers, VK ${error.code}, offset ${offset}).`);
+      continue;
     }
+    for (const id of groupIds) ids.add(id);
+    limited ||= groupLimited;
     groups.push({id: group.id, name: group.name});
+  }
+  if (found.items.length && !groups.length) {
+    throw new SearchError(`Ни один список участников не удалось получить. ${warnings.join(' ')}`);
   }
   onProgress(`Поиск завершён. Уникальных ID: ${ids.size}.`);
   return {ids: [...ids].sort((a, b) => a - b), groups, limited, warnings};

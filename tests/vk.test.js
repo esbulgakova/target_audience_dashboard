@@ -158,14 +158,14 @@ test('known errors and arbitrary raw errors cannot leak their payload', () => {
   assert.equal(safeMessage({error_type: 'client_error', error_data: {error_code: 5}}), safeMessage(null));
 });
 
-test('any failed page rejects the whole search rather than returning collected IDs', async t => {
+test('a rate limit on a later page rejects the whole search rather than returning collected IDs', async t => {
   const bridge = fakeBridge([
     response(1, [group()]), response(3, [11, 12]),
-    {error: {error_code: 15, error_msg: token, request_params: [{value: token}]}},
+    {error: {error_code: 6, error_msg: token, request_params: [{value: token}]}},
   ]);
   await assert.rejects(run(t, () => findPeople(bridge, 'книги')), error => {
     safeFailure(error);
-    assert.match(safeMessage(error), /запретил доступ/);
+    assert.match(safeMessage(error), /Слишком много запросов/);
     assert.equal(error.ids, undefined);
     return true;
   });
@@ -233,4 +233,161 @@ test('initialization timeout also blocks retries until reload', async t => {
   await assert.rejects(initializeBridge(bridge), error => error.reloadRequired === true);
   await assert.rejects(findPeople(bridge, 'книги'), error => error.reloadRequired === true);
   assert.equal(calls, 1);
+});
+
+test('skips a denied community and reads the next one for both API error shapes', async t => {
+  await run(t, async () => {
+    for (const code of [15, 203]) {
+      for (const rejected of [false, true]) {
+        const denied = {error_code: code, error_msg: token, request_params: [{value: token}]};
+        const bridge = fakeBridge([
+          response(2, [group(10), group(20)]),
+          rejected ? () => {throw {error_type: 'api_error', error_data: denied};} : {error: denied},
+          response(2, [82, 81]),
+        ]);
+        const result = await findPeople(bridge, 'программирование');
+        assert.deepEqual(result.ids, [81, 82]);
+        assert.deepEqual(result.groups, [{id: 20, name: 'Группа 20'}]);
+        assert.equal(result.warnings.length, 1);
+        assert.match(result.warnings[0], /groups\.getMembers/);
+        assert.match(result.warnings[0], new RegExp('\\b' + code + '\\b'));
+        assert.match(result.warnings[0], /\b10\b/);
+        assert.match(result.warnings[0], /offset[ =:]?0/);
+        assert.ok(!JSON.stringify(result).includes(token));
+        assert.deepEqual(apiCalls(bridge).slice(1).map(call => call.params.params.group_id), [10, 20]);
+      }
+    }
+  });
+});
+
+test('discards only the failed community when a later page is denied', async t => {
+  const bridge = fakeBridge([
+    response(3, [group(10), group(20), group(30)]),
+    response(2, [101, 999]),
+    response(3, [999, 202]),
+    {error: {error_code: 15, error_msg: token}},
+    response(1, [303]),
+  ]);
+  const result = await run(t, () => findPeople(bridge, 'фото'));
+  assert.deepEqual(result.ids, [101, 303, 999]);
+  assert.deepEqual(result.groups.map(item => item.id), [10, 30]);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /groups\.getMembers/);
+  assert.match(result.warnings[0], /\b20\b/);
+  assert.match(result.warnings[0], /offset[ =:]?2/);
+  assert.ok(!JSON.stringify(result).includes(token));
+  assert.deepEqual(apiCalls(bridge).slice(1).map(call => call.params.params.offset), [0, 0, 2, 0]);
+});
+
+test('all denied communities produce an error instead of a successful empty audience', async t => {
+  const bridge = fakeBridge([
+    response(2, [group(10), group(20)]),
+    {error: {error_code: 15, error_msg: token}},
+    {error: {error_code: 203, request_params: [token]}},
+  ]);
+  await assert.rejects(run(t, () => findPeople(bridge, 'книги')), error => {
+    safeFailure(error);
+    assert.match(safeMessage(error), /groups\.getMembers/);
+    assert.match(safeMessage(error), /\b10\b/);
+    assert.match(safeMessage(error), /\b20\b/);
+    assert.equal(error.ids, undefined);
+    return true;
+  });
+  assert.equal(apiCalls(bridge).length, 3);
+});
+
+test('only closed communities are not reported as a successful empty audience', async () => {
+  const bridge = fakeBridge([response(1, [group(10, {is_closed: 1})])]);
+  await assert.rejects(findPeople(bridge, 'книги'), error => {
+    safeFailure(error);
+    assert.match(safeMessage(error), /\b10\b/);
+    return true;
+  });
+  assert.equal(apiCalls(bridge).length, 1);
+});
+
+test('a denied community search remains fatal and identifies groups.search safely', async () => {
+  for (const rejected of [false, true]) {
+    const denied = {error_code: 15, error_msg: token, request_params: [token]};
+    const bridge = fakeBridge([
+      rejected ? () => {throw {error_type: 'api_error', error_data: denied};} : {error: denied},
+    ]);
+    await assert.rejects(findPeople(bridge, 'книги'), error => {
+      safeFailure(error);
+      assert.equal(error.code, 15);
+      assert.match(safeMessage(error), /groups\.search/);
+      assert.match(safeMessage(error), /\b15\b/);
+      return true;
+    });
+    assert.equal(apiCalls(bridge).length, 1);
+  }
+});
+
+test('permission subcodes stay fatal rather than silently skipping communities', async t => {
+  await run(t, async () => {
+    for (const subcode of [1133, 1134, 9999]) {
+      for (const rejected of [false, true]) {
+        const denied = {error_code: 15, error_subcode: subcode, error_msg: token};
+        const bridge = fakeBridge([
+          response(2, [group(10), group(20)]),
+          rejected ? () => {throw {error_type: 'api_error', error_data: denied};} : {error: denied},
+        ]);
+        await assert.rejects(findPeople(bridge, 'книги'), error => {
+          safeFailure(error);
+          assert.equal(error.code, 15);
+          assert.equal(error.subcode, subcode);
+          assert.match(safeMessage(error), /groups\.getMembers/);
+          assert.ok(safeMessage(error).includes(String(subcode)));
+          return true;
+        });
+        assert.equal(apiCalls(bridge).length, 2);
+      }
+    }
+  });
+});
+
+test('authorization, quota and other API errors are not treated as unavailable communities', async t => {
+  await run(t, async () => {
+    for (const code of [5, 6, 14, 18, 29, 200, 1051]) {
+      const bridge = fakeBridge([
+        response(2, [group(10), group(20)]),
+        {error: {error_code: code, error_msg: token}},
+      ]);
+      await assert.rejects(findPeople(bridge, 'книги'), error => {
+        safeFailure(error);
+        assert.equal(error.code, code);
+        assert.match(safeMessage(error), /groups\.getMembers/);
+        return true;
+      });
+      assert.equal(apiCalls(bridge).length, 2);
+    }
+  });
+});
+
+test('a client_error with code 15 is not an API permission denial', async t => {
+  const bridge = fakeBridge([
+    response(2, [group(10), group(20)]),
+    () => {throw {error_type: 'client_error', error_data: {error_code: 15, error_reason: token}};},
+  ]);
+  await assert.rejects(run(t, () => findPeople(bridge, 'книги')), error => {
+    safeFailure(error);
+    assert.notEqual(error.code, 15);
+    return true;
+  });
+  assert.equal(apiCalls(bridge).length, 2);
+});
+
+
+test('a malformed subcode cannot leak data or turn a failure into a skipped community', async t => {
+  const bridge = fakeBridge([
+    response(2, [group(10), group(20)]),
+    () => {throw {error_type: 'api_error', error_data: {error_code: 15, error_subcode: token, error_msg: token}};},
+  ]);
+  await assert.rejects(run(t, () => findPeople(bridge, 'книги')), error => {
+    safeFailure(error);
+    assert.equal(error.code, null);
+    assert.equal(error.subcode, null);
+    return true;
+  });
+  assert.equal(apiCalls(bridge).length, 2);
 });

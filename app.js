@@ -80,7 +80,9 @@ form.addEventListener('submit', async event => {
     empty.hidden = audience.ids.length > 0;
     idList.hidden = audience.ids.length === 0;
     result.hidden = false;
-    status.textContent = audience.ids.length ? 'Готово. Список можно скачать или скопировать.' : 'Поиск завершён.';
+    status.textContent = audience.warnings.length
+      ? 'Поиск завершён с пропусками. Причины указаны под списком сообществ.'
+      : audience.ids.length ? 'Готово. Список можно скачать или скопировать.' : 'Поиск завершён.';
   } catch (error) {
     clearResult();
     reloadRequired = error?.reloadRequired === true;
