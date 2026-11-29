@@ -1,0 +1,11 @@
+{
+  "app_id": 54930253,
+  "static_path": "dist",
+  "endpoints": {
+    "web": "index.html",
+    "mobile": "index.html",
+    "mvk": "index.html"
+  },
+  "update_prod": false,
+  "update_dev": true
+}

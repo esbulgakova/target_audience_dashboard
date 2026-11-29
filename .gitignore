@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build.zip
+.env
+.env.*
+.venv*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.sqlite*
+*.log
+state/
+.streamlit/secrets.toml
+.DS_Store

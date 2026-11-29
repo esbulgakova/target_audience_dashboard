@@ -1,0 +1,26 @@
+{
+  "name": "vk-community-people",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "homepage": ".",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "build": "node scripts/build.mjs",
+    "predev": "npm run build",
+    "dev": "node scripts/preview.mjs",
+    "preview": "node scripts/preview.mjs",
+    "predeploy": "npm run build",
+    "deploy": "node scripts/deploy.cjs"
+  },
+  "dependencies": {
+    "@vkontakte/vk-bridge": "3.0.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "@vkontakte/vk-miniapps-deploy": "1.0.4"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
